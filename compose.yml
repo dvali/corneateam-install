@@ -1,0 +1,55 @@
+# A clinic's own server, as install.sh lays it out in /opt/corneateam (13 Nov 2026).
+#
+# Every server runs this, app.drdinu.ro included (with deploy/app.drdinu.ro's
+# override for the volumes it already had). Nothing is built on any of them: `corneateam-app:current` is a published image
+# given a local name, and update.sh is what moves that name — when the owner presses
+# Update, to the new version once it has passed its check, back to the previous one
+# when it has not. `pull_policy: never` keeps Compose from fetching on its own.
+name: corneateam
+
+services:
+  app:
+    image: corneateam-app:current
+    pull_policy: never
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - CORNEATEAMAPP_DATA=/data
+      - LITREVIEW_DATA=/litreview-data
+      - CORNEATEAMAPP_BACKUPS=/backups
+      - CORNEATEAMAPP_COOKIE_SECURE=1
+      - CORNEATEAMAPP_DOCS=0
+      - CORNEATEAMAPP_UPDATES=/updates
+    volumes:
+      - data:/data
+      - litreview-data:/litreview-data
+      - backups:/backups
+      # The updater's folder (update.sh ⇄ app/updates.py): what is downloaded and
+      # waiting, what the updater is doing, and the owner's request to install.
+      - ./updates:/updates
+    # On the loopback only: Caddy, on the host's network, is the one way in.
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  # On the host's network so it can reach both what it fronts: the install page
+  # (bootstrap.py, a host process on 127.0.0.1:8099) before the app exists, and the
+  # app on 127.0.0.1:8000 after. The firewall install.sh sets up covers it, as it
+  # covers any host process. ./caddy is mounted as a directory, not the file, so a
+  # replaced Caddyfile is seen by `caddy reload`.
+  caddy:
+    image: caddy:2.10
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - DOMAIN=${DOMAIN}
+    volumes:
+      - ./caddy:/etc/caddy:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  data:
+  litreview-data:
+  backups:
+  caddy-data:
+  caddy-config:

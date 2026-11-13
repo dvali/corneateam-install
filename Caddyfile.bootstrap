@@ -1,0 +1,4 @@
+# While the app is being installed: the install page (bootstrap.py) answers.
+{$DOMAIN} {
+	reverse_proxy 127.0.0.1:8099
+}
