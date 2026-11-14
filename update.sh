@@ -10,6 +10,13 @@
 #                       updates/request.json — the owner pressed Update (or Check now)
 #                       on Admin → Data → Updates.
 #   update.sh apply     the same install by hand, for the maintainer.
+#   update.sh restore <backup>
+#                       put a backup back (14 Nov 2026) — what the owner's Restore on
+#                       Admin → Backups asks for, or the maintainer by hand. Checks the
+#                       zip, backs up what is there now (before-restore/), stops the
+#                       app, puts the backup's files in place from a one-off container
+#                       of the same image, starts it, and puts the before-restore copy
+#                       back if it does not answer. `update.sh restore` alone lists them.
 #   update.sh units     (re)write the systemd units above; install.sh runs it.
 #
 # Installing:
@@ -76,10 +83,18 @@ PY
 }
 state() { put state.json "state=$1" "message=${2:-}" "at=$(now)"; }
 
+# The app's own folder for downloads, owned by the container's user (uid 10001), who has
+# no account on the host. Newer Ubuntu's install (the Rust coreutils) refuses a numeric
+# owner that has no account, so this sets it with Python, which only needs the number.
+updates_dir() {
+  mkdir -p "$UPD" && chmod 755 "$UPD"
+  python3 -c 'import os,sys; os.chown(sys.argv[1], 10001, 10001)' "$UPD"
+}
+
 # The systemd units that run this, written by this — install.sh and the cutover call
 # it, so there is one copy of them.
 if [ "$mode" = units ]; then
-  install -d -m 755 -o 10001 -g 10001 "$UPD"
+  updates_dir
   cat >/etc/systemd/system/corneateam-update.service <<EOF
 [Unit]
 Description=CorneaTeam: look for a new version (downloads it; installs nothing)
@@ -128,7 +143,7 @@ EOF
 fi
 
 [ -f .installed ] || { echo "not installed yet; nothing to update"; exit 0; }
-install -d -m 755 -o 10001 -g 10001 "$UPD"
+updates_dir
 
 healthy() {
   local end=$((SECONDS + ${1:-180}))
@@ -161,7 +176,8 @@ check() {
     "revision=$(label "$new" org.opencontainers.image.revision)" \
     "builtAt=$(label "$new" org.opencontainers.image.created)" \
     "changes:json=$(label "$new" corneateam.changes)" \
-    "bad:json=$bad" "channel=${channel:-stable}" "checkedAt=$(now)"
+    "bad:json=$bad" "channel=${channel:-stable}" "checkedAt=$(now)" \
+    'features:json=["restore"]'
   if [ "$new" != "$(running)" ] && [ "$bad" = false ]; then
     echo "$(rev "$new") is downloaded and offered on Admin"
   else
@@ -232,7 +248,76 @@ apply() {
   return 1
 }
 
+# ── put a backup back ────────────────────────────────────────────────────────
+# The app stays up while the zip is checked and the current data backed up, and is
+# stopped only for the swap: `python -m app.restore apply` runs in a one-off container
+# with the app's volumes, so no open connection is left holding the old files.
+rstate() { put restore.json "state=$1" "message=${2:-}" "name=${rname:-}" "at=$(now)"; }
+
+put_back() {   # $1 the zip's name, $2 who; the app must be stopped
+  docker compose run --rm --no-deps -T app python -m app.restore apply "$1" --by "$2" >>update.log 2>&1
+}
+
+restore() {
+  rname=$1
+  local by=${2:-the maintainer} before
+  if ! [[ $rname =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$ ]]; then
+    rstate failed "No such backup."
+    echo "not a backup's name: $rname" >&2
+    return 1
+  fi
+  log "restore of $rname asked for by $by"
+  rstate restoring "Checking the backup"
+  if ! docker compose exec -T app python -m app.restore check "$rname" >>update.log 2>&1; then
+    log "$rname did not pass its check; nothing changed"
+    rstate failed "That backup did not pass its check, so nothing was changed."
+    return 1
+  fi
+  rstate restoring "Saving a copy of the data as it is now"
+  if ! before=$(docker compose exec -T app python -m app.backup before-restore 2>>update.log | tr -d '\r' | tail -1) \
+      || [ -z "$before" ]; then
+    log "the backup before the restore failed; not restoring"
+    rstate failed "The copy of the current data could not be taken, so nothing was changed."
+    return 1
+  fi
+  log "the data as it was is kept as before-restore/$before"
+
+  rstate restoring "Restoring — the app is restarting"
+  docker compose stop app >>update.log 2>&1
+  if put_back "$rname" "$by"; then
+    docker compose up -d app >>update.log 2>&1
+    if healthy 180; then
+      log "restored $rname"
+      rstate done "Restored. The data as it was before is kept as $before."
+      return 0
+    fi
+    log "the app did not answer on $rname; putting $before back"
+    docker compose logs --no-color --tail 80 app >>update.log 2>&1 || true
+    docker compose stop app >>update.log 2>&1
+  else
+    log "putting $rname in place failed; putting $before back"
+  fi
+  if put_back "$before" "rollback"; then
+    docker compose up -d app >>update.log 2>&1
+    if healthy 180; then
+      rstate failed "The restore did not work, so the data was put back as it was. Nothing is lost."
+      return 1
+    fi
+  else
+    docker compose up -d app >>update.log 2>&1
+  fi
+  log "RESTORE FAILED AND THE APP IS NOT ANSWERING: needs the maintainer ($before holds the data as it was)"
+  rstate failed "The restore failed and the app is not answering. Ask the maintainer."
+  return 1
+}
+
 case "$mode" in
+  restore)
+    if [ -z "${2:-}" ]; then
+      docker compose exec -T app python -m app.restore list
+    else
+      restore "$2" "${3:-the maintainer}"
+    fi ;;
   check)
     check ;;
   apply)
@@ -244,6 +329,8 @@ case "$mode" in
              "$UPD/request.json" 2>/dev/null || true)
     by=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("by",""))' \
          "$UPD/request.json" 2>/dev/null || true)
+    name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("name",""))' \
+           "$UPD/request.json" 2>/dev/null || true)
     rm -f "$UPD/request.json"
     case "$action" in
       check)
@@ -252,9 +339,11 @@ case "$mode" in
       apply)
         log "update asked for by ${by:-the owner}"
         apply ;;
+      restore)
+        restore "$name" "${by:-the owner}" ;;
       *) echo "ignoring a request with no known action" ;;
     esac ;;
   *)
-    echo "usage: update.sh check | apply | request | units" >&2
+    echo "usage: update.sh check | apply | request | restore [<backup>] | units" >&2
     exit 2 ;;
 esac
