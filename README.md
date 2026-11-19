@@ -21,7 +21,7 @@ the clinic.
 | `install.sh` | what the line runs |
 | `bootstrap.py` | the install page, until the app is installed |
 | `compose.yml`, `Caddyfile.*` | the server's layout: the app, and Caddy for HTTPS |
-| `update.sh` | looks for new versions and offers them on the app's Admin; installs one when the owner presses Update, with a backup first and a rollback if it does not answer |
+| `update.sh` | looks for new versions and offers them on the app's Admin; installs one when the owner presses Update, with a backup first and a rollback if it does not answer; then replaces itself and `caddy/Caddyfile` with the new version's copies (the Caddyfile only if nobody edited it by hand — otherwise it leaves the new one beside it as `Caddyfile.offered`) |
 
 ## Restoring a backup
 

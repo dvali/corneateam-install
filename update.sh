@@ -8,7 +8,7 @@
 #                       and tell the app (updates/available.json). Nothing restarts.
 #   update.sh request   what corneateam-update.path runs when the app leaves
 #                       updates/request.json — the owner pressed Update (or Check now)
-#                       on Admin → Data → Updates.
+#                       on Admin → Data & updates → Updates.
 #   update.sh apply     the same install by hand, for the maintainer.
 #   update.sh restore <backup>
 #                       put a backup back (14 Nov 2026) — what the owner's Restore on
@@ -163,8 +163,66 @@ running() {
   echo "$r"
 }
 
+# ── the HTTPS proxy's rules ──────────────────────────────────────────────────
+# The Caddyfile travels with the app too (15 Nov 2026): the copy the running version
+# carries replaces caddy/Caddyfile, as update.sh replaces itself. Until then it
+# reached a server only at install, so a fix to it — reading the visitor's address
+# behind Cloudflare, the first — never reached a clinic already running.
+#
+# Only a file nobody edited: caddy/Caddyfile is replaced only while it is still the
+# Caddyfile.app beside it, the one the install (or the last of these) put there. A
+# maintainer's hand edit is left alone, and the version's file is put beside it as
+# caddy/Caddyfile.offered to compare. The new file is checked by the running Caddy
+# before it goes in, the change is a `caddy reload` (open connections are kept),
+# and a reload that fails puts the old file back. Run after an update and by every
+# check, so the first update to carry this still brings its Caddyfile: the old
+# updater installs the new one, whose next check does it.
+caddy_sync() {
+  local cur=caddy/Caddyfile ship=Caddyfile.app new=caddy/Caddyfile.new
+  [ -f "$cur" ] && [ -f "$ship" ] || return 0
+  if ! docker run --rm --entrypoint cat "$LOCAL" /app/web/install/Caddyfile.app >"$new" 2>/dev/null \
+      || [ ! -s "$new" ]; then
+    rm -f "$new"
+    return 0
+  fi
+  if cmp -s "$new" "$ship"; then
+    rm -f "$new"
+    return 0
+  fi
+  if ! cmp -s "$cur" "$ship"; then
+    if ! cmp -s "$new" caddy/Caddyfile.offered 2>/dev/null; then
+      mv "$new" caddy/Caddyfile.offered
+      log "caddy/Caddyfile was edited by hand, so it is left as it is; this version's is caddy/Caddyfile.offered"
+    fi
+    rm -f "$new"
+    return 0
+  fi
+  chmod 644 "$new"
+  if ! docker compose exec -T caddy caddy validate --config /etc/caddy/Caddyfile.new \
+      --adapter caddyfile >/dev/null 2>>update.log; then
+    log "this version's Caddyfile did not pass Caddy's check; the one in place stays"
+    rm -f "$new"
+    return 1
+  fi
+  cp -p "$cur" caddy/Caddyfile.before-update
+  mv "$new" "$cur"
+  if docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile \
+      --adapter caddyfile >/dev/null 2>>update.log; then
+    cp -p "$cur" "$ship"
+    rm -f caddy/Caddyfile.offered
+    log "the Caddyfile was updated (the one before is caddy/Caddyfile.before-update)"
+    return 0
+  fi
+  mv caddy/Caddyfile.before-update "$cur"
+  docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile \
+    --adapter caddyfile >/dev/null 2>>update.log || true
+  log "Caddy would not reload with this version's Caddyfile; the one before is back"
+  return 1
+}
+
 # ── look ─────────────────────────────────────────────────────────────────────
 check() {
+  caddy_sync || true
   local new bad=false
   if ! docker pull -q "$IMAGE" >/dev/null 2>&1; then
     echo "could not download $IMAGE"
@@ -227,6 +285,7 @@ apply() {
       fi
     fi
     rm -f update.sh.new
+    caddy_sync || true
     docker image prune -f >/dev/null
     check >/dev/null || true
     return 0
