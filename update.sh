@@ -33,6 +33,10 @@
 #
 # The channel is CORNEATEAM_CHANNEL in .env: `stable` (every clinic) unless it says
 # `early` (app.drdinu.ro, offered each push that passed — see deploy/build-early).
+# Since 30 Nov 2026 the owner switches it on the Updates card (a `channel` request).
+# A channel's newest may be older than what runs — stable after early — and an older
+# version is never offered or installed: its program would run on databases the newer
+# one already changed. The server waits until that channel passes what runs.
 #
 # The app and this script talk only through /opt/corneateam/updates (app/updates.py
 # has the other side). The app gives no command and names no image: this installs
@@ -163,6 +167,36 @@ running() {
   echo "$r"
 }
 
+# Whether image $1 is older than image $2 (30 Nov 2026): its commit is in $2's history
+# (the changes label), or it was built before it. Never offered, never installed.
+older_than() {
+  local nr rr
+  nr=$(label "$1" org.opencontainers.image.revision)
+  rr=$(label "$2" org.opencontainers.image.revision)
+  [ -n "$nr" ] && [ "$nr" = "$rr" ] && return 1
+  if [ -n "$nr" ] && label "$2" corneateam.changes | grep -q "\"$nr\""; then
+    return 0
+  fi
+  local nb rb
+  nb=$(label "$1" org.opencontainers.image.created)
+  rb=$(label "$2" org.opencontainers.image.created)
+  [ -n "$nb" ] && [ -n "$rb" ] && [[ "$nb" < "$rb" ]]
+}
+
+# The owner's choice of channel (30 Nov 2026), written to .env where every run reads it.
+set_channel() {
+  local want=$1 by=${2:-the owner}
+  touch .env
+  if grep -q '^CORNEATEAM_CHANNEL=' .env; then
+    sed -i "s/^CORNEATEAM_CHANNEL=.*/CORNEATEAM_CHANNEL=$want/" .env
+  else
+    printf 'CORNEATEAM_CHANNEL=%s\n' "$want" >> .env
+  fi
+  log "channel set to $want by $by (was ${channel:-stable})"
+  channel=$want
+  IMAGE=${CORNEATEAM_IMAGE:-ghcr.io/dvali/corneateamapp:$channel}
+}
+
 # ── the HTTPS proxy's rules ──────────────────────────────────────────────────
 # The Caddyfile travels with the app too (15 Nov 2026): the copy the running version
 # carries replaces caddy/Caddyfile, as update.sh replaces itself. Until then it
@@ -230,13 +264,15 @@ check() {
   fi
   new=$(docker image inspect -f '{{.Id}}' "$IMAGE")
   [ "$new" = "$(cat bad-image 2>/dev/null || true)" ] && bad=true
+  local older=false
+  [ "$new" != "$(running)" ] && older_than "$new" "$(running)" && older=true
   put available.json \
     "revision=$(label "$new" org.opencontainers.image.revision)" \
     "builtAt=$(label "$new" org.opencontainers.image.created)" \
     "changes:json=$(label "$new" corneateam.changes)" \
-    "bad:json=$bad" "channel=${channel:-stable}" "checkedAt=$(now)" \
-    'features:json=["restore"]'
-  if [ "$new" != "$(running)" ] && [ "$bad" = false ]; then
+    "bad:json=$bad" "older:json=$older" "channel=${channel:-stable}" "checkedAt=$(now)" \
+    'features:json=["restore","channel"]'
+  if [ "$new" != "$(running)" ] && [ "$bad" = false ] && [ "$older" = false ]; then
     echo "$(rev "$new") is downloaded and offered on Admin"
   else
     echo "nothing new ($(rev "$(running)") runs)"
@@ -254,6 +290,10 @@ apply() {
   fi
   if [ "$new" = "$(cat bad-image 2>/dev/null || true)" ]; then
     state failed "That version failed here before; it is not installed again."
+    return 0
+  fi
+  if older_than "$new" "$old"; then
+    state idle "The ${channel:-stable} channel's version is older than the one running; it is not installed."
     return 0
   fi
 
@@ -390,10 +430,20 @@ case "$mode" in
          "$UPD/request.json" 2>/dev/null || true)
     name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("name",""))' \
            "$UPD/request.json" 2>/dev/null || true)
+    want=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("channel",""))' \
+           "$UPD/request.json" 2>/dev/null || true)
     rm -f "$UPD/request.json"
     case "$action" in
       check)
         state checking "Looking for a new version"
+        if check >/dev/null; then state idle ""; else state idle "Could not reach the download just now."; fi ;;
+      channel)
+        case "$want" in
+          early|stable) ;;
+          *) echo "ignoring a channel request naming no known channel"; exit 0 ;;
+        esac
+        set_channel "$want" "$by"
+        state checking "Looking for the newest $want version"
         if check >/dev/null; then state idle ""; else state idle "Could not reach the download just now."; fi ;;
       apply)
         log "update asked for by ${by:-the owner}"
